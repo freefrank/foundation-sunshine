@@ -46,7 +46,7 @@ namespace terminal_api {
     constexpr auto kKeepalive = 15s;
     constexpr auto kHousekeeping = 5s;
 
-    using clock_t = std::chrono::steady_clock;
+    using steady_t = std::chrono::steady_clock;
 
     const web::CaseInsensitiveMultimap json_headers {
       { "Content-Type", "application/json" },
@@ -164,10 +164,10 @@ namespace terminal_api {
       std::string replay;  ///< the last kReplayBytes of output
       std::uint64_t replay_start = 0;  ///< stream offset of replay[0]
       resp_https_t reader;  ///< the attached output stream, if any
-      clock_t::time_point detached_since = clock_t::now();
-      clock_t::time_point last_keepalive = clock_t::now();
+      steady_t::time_point detached_since = steady_t::now();
+      steady_t::time_point last_keepalive = steady_t::now();
       std::optional<long long> exit_code;  ///< set once the shell has exited and its output is drained
-      clock_t::time_point exited_at;
+      steady_t::time_point exited_at;
       bool exit_delivered = false;
       bool killed = false;
 
@@ -215,7 +215,7 @@ namespace terminal_api {
       void
       detach_locked() {
         reader.reset();
-        detached_since = clock_t::now();
+        detached_since = steady_t::now();
       }
 
       void
@@ -258,6 +258,15 @@ namespace terminal_api {
       std::condition_variable wake;
       bool stopping = false;
       std::thread housekeeper;
+
+      ~registry_t() {
+        {
+          std::lock_guard lock { mu };
+          stopping = true;
+        }
+        wake.notify_all();
+        if (housekeeper.joinable()) housekeeper.join();
+      }
     };
 
     registry_t &
@@ -287,7 +296,7 @@ namespace terminal_api {
 
       std::lock_guard lock { session->mu };
       session->exit_code = session->process_exit.load();
-      session->exited_at = clock_t::now();
+      session->exited_at = steady_t::now();
       BOOST_LOG(info) << "Terminal: session "sv << session->id.substr(0, 8) << " ended with code "sv << *session->exit_code;
       session->send_exit_locked();
     }
@@ -403,8 +412,8 @@ namespace terminal_api {
                              CreateProcessAsUserW(token, nullptr, command.data(), nullptr, nullptr, FALSE, flags, environment, cwd, &startup.StartupInfo, &process) :
                              CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, flags, environment, cwd, &startup.StartupInfo, &process);
       if (!created) {
-        const auto error = GetLastError();
-        BOOST_LOG(error) << "Terminal: could not start ["sv << config::nvhttp.remote_terminal_command << "]: "sv << error;
+        const auto last_error = GetLastError();
+        BOOST_LOG(error) << "Terminal: could not start ["sv << config::nvhttp.remote_terminal_command << "]: "sv << last_error;
         return spawn_error_t { web::StatusCode::internal_server_error, "spawn_failed" };
       }
       if (session->job && !AssignProcessToJobObject(session->job, process.hProcess)) {
@@ -429,7 +438,7 @@ namespace terminal_api {
         r.wake.wait_for(lock, kHousekeeping);
         if (r.stopping) break;
 
-        const auto now = clock_t::now();
+        const auto now = steady_t::now();
         for (auto it = r.sessions.begin(); it != r.sessions.end();) {
           auto &session = it->second;
           if (r.is_paired && !r.is_paired(session->client_uuid)) {
@@ -450,9 +459,7 @@ namespace terminal_api {
             }
             else if (now - session->last_keepalive >= kKeepalive) {
               session->last_keepalive = now;
-              session->send_locked(": keepalive
-
-");
+              session->send_locked(": keepalive\n\n");
             }
           }
           if (idle) {
@@ -511,8 +518,8 @@ namespace terminal_api {
 
 #ifdef _WIN32
       auto result = spawn(req->client_uuid, *dims);
-      if (auto *error = std::get_if<spawn_error_t>(&result)) {
-        return reply_error(resp, error->status, error->error);
+      if (auto *failure = std::get_if<spawn_error_t>(&result)) {
+        return reply_error(resp, failure->status, failure->error);
       }
       auto session = std::get<std::shared_ptr<session_t>>(std::move(result));
       {
@@ -556,7 +563,7 @@ namespace terminal_api {
       });
       resp->send();
       session->reader = std::move(resp);
-      session->last_keepalive = clock_t::now();
+      session->last_keepalive = steady_t::now();
 
       const auto start = std::clamp(offset, session->replay_start, session->end_offset());
       session->send_locked("event: start\ndata: " + std::to_string(start) + "\n\n");
