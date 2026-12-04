@@ -1,0 +1,665 @@
+/**
+ * @file src/terminal/terminal_api.cpp
+ * @brief Remote terminal for paired clients over the nvhttp HTTPS port.
+ */
+#include "terminal_api.h"
+
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <atomic>
+#include <cstdint>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <utility>
+#include <variant>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+#include <openssl/evp.h>
+#include <openssl/rand.h>
+
+#include "src/config.h"
+#include "src/logging.h"
+#include "src/utility.h"
+
+#ifdef _WIN32
+  #include <windows.h>
+  #include <userenv.h>
+
+  #include "src/platform/windows/misc.h"
+#endif
+
+using namespace std::literals;
+
+namespace terminal_api {
+  namespace {
+    constexpr std::size_t kMaxSessionsPerClient = 4;
+    constexpr std::size_t kMaxSessions = 8;
+    constexpr std::size_t kReplayBytes = 1 << 20;  ///< output kept so a client can reattach
+    constexpr std::size_t kMaxInputBytes = 64 * 1024;
+    constexpr auto kDetachedLifetime = 30min;  ///< a shell nobody reads from is ended after this
+    constexpr auto kExitedLifetime = 1min;  ///< how long an exit waits to be collected
+    constexpr auto kKeepalive = 15s;
+    constexpr auto kHousekeeping = 5s;
+
+    using clock_t = std::chrono::steady_clock;
+
+    const web::CaseInsensitiveMultimap json_headers {
+      { "Content-Type", "application/json" },
+      { "Cache-Control", "no-store" },
+    };
+
+    void
+    reply(const resp_https_t &resp, web::StatusCode status, const nlohmann::json &body) {
+      resp->write(status, body.dump(), json_headers);
+    }
+
+    void
+    reply_error(const resp_https_t &resp, web::StatusCode status, std::string_view error) {
+      reply(resp, status, nlohmann::json { { "error", error } });
+    }
+
+    std::string
+    base64(std::string_view bytes) {
+      if (bytes.empty()) return {};
+      std::string out(4 * ((bytes.size() + 2) / 3), '\0');
+      const int n = EVP_EncodeBlock(
+        reinterpret_cast<unsigned char *>(out.data()),
+        reinterpret_cast<const unsigned char *>(bytes.data()),
+        static_cast<int>(bytes.size()));
+      out.resize(n < 0 ? 0 : static_cast<std::size_t>(n));
+      return out;
+    }
+
+    std::string
+    random_id() {
+      unsigned char raw[16];
+      if (RAND_bytes(raw, sizeof(raw)) != 1) return {};
+      static constexpr char hex[] = "0123456789abcdef";
+      std::string id;
+      for (auto b : raw) {
+        id += hex[b >> 4];
+        id += hex[b & 0xF];
+      }
+      return id;
+    }
+
+    struct dims_t {
+      short cols;
+      short rows;
+    };
+
+    std::optional<dims_t>
+    parse_dims(const std::string &body) {
+      auto json = nlohmann::json::parse(body, nullptr, false);
+      if (json.is_discarded() || !json.is_object()) return std::nullopt;
+      const auto cols = json.find("cols");
+      const auto rows = json.find("rows");
+      if (cols == json.end() || rows == json.end() || !cols->is_number_integer() || !rows->is_number_integer()) return std::nullopt;
+      const auto c = cols->get<long long>();
+      const auto r = rows->get<long long>();
+      if (c < 2 || c > 1000 || r < 2 || r > 500) return std::nullopt;
+      return dims_t { static_cast<short>(c), static_cast<short>(r) };
+    }
+
+#ifdef _WIN32
+  #ifndef PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE
+    #define PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE ProcThreadAttributeValue(22, FALSE, TRUE, FALSE)
+  #endif
+    // Resolved at run time so the build does not depend on the SDK headers
+    // exposing ConPTY, and an old Windows answers "unsupported" instead of
+    // failing to start.
+    using pty_t = void *;
+    using create_pty_fn = HRESULT(WINAPI *)(COORD, HANDLE, HANDLE, DWORD, pty_t *);
+    using resize_pty_fn = HRESULT(WINAPI *)(pty_t, COORD);
+    using close_pty_fn = void(WINAPI *)(pty_t);
+
+    struct conpty_api_t {
+      create_pty_fn create = nullptr;
+      resize_pty_fn resize = nullptr;
+      close_pty_fn close = nullptr;
+    };
+
+    const conpty_api_t &
+    conpty() {
+      static const conpty_api_t api = [] {
+        conpty_api_t out;
+        if (auto kernel = GetModuleHandleW(L"kernel32.dll")) {
+          out.create = reinterpret_cast<create_pty_fn>(GetProcAddress(kernel, "CreatePseudoConsole"));
+          out.resize = reinterpret_cast<resize_pty_fn>(GetProcAddress(kernel, "ResizePseudoConsole"));
+          out.close = reinterpret_cast<close_pty_fn>(GetProcAddress(kernel, "ClosePseudoConsole"));
+        }
+        if (!out.create || !out.resize || !out.close) out = {};
+        return out;
+      }();
+      return api;
+    }
+
+    bool
+    supported() {
+      return conpty().create != nullptr;
+    }
+
+    void
+    close_handle(HANDLE &handle) {
+      if (handle && handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+      handle = nullptr;
+    }
+#else
+    bool
+    supported() {
+      return false;
+    }
+#endif
+
+    struct session_t {
+      std::string id;
+      std::string client_uuid;
+
+      std::mutex mu;  ///< guards everything below it
+      std::string replay;  ///< the last kReplayBytes of output
+      std::uint64_t replay_start = 0;  ///< stream offset of replay[0]
+      resp_https_t reader;  ///< the attached output stream, if any
+      clock_t::time_point detached_since = clock_t::now();
+      clock_t::time_point last_keepalive = clock_t::now();
+      std::optional<long long> exit_code;  ///< set once the shell has exited and its output is drained
+      clock_t::time_point exited_at;
+      bool exit_delivered = false;
+      bool killed = false;
+
+#ifdef _WIN32
+      std::mutex input_mu;
+      HANDLE input = nullptr;  ///< our end of the pseudoconsole's input pipe
+      HANDLE output = nullptr;  ///< our end of the pseudoconsole's output pipe
+      HANDLE process = nullptr;
+      HANDLE job = nullptr;
+      pty_t pty = nullptr;
+      std::atomic<DWORD> process_exit { 0 };
+
+      ~session_t() {
+        close_handle(input);
+        close_handle(output);
+        close_handle(process);
+        close_handle(job);  // kill-on-close takes down anything the shell left behind
+      }
+#endif
+
+      std::uint64_t
+      end_offset() const {
+        return replay_start + replay.size();
+      }
+
+      bool
+      reader_alive() const {
+        return reader && !reader->closed();
+      }
+
+      /// Send a frame to the attached reader; the caller holds `mu`.
+      void
+      send_locked(const std::string &frame) {
+        if (!reader_alive()) return;
+        try {
+          *reader << frame;
+          reader->send();
+        }
+        catch (const std::exception &e) {
+          BOOST_LOG(debug) << "Terminal: output stream write failed: "sv << e.what();
+          detach_locked();
+        }
+      }
+
+      void
+      detach_locked() {
+        reader.reset();
+        detached_since = clock_t::now();
+      }
+
+      void
+      send_exit_locked() {
+        if (!exit_code || !reader_alive()) return;
+        send_locked("event: exit\ndata: " + std::to_string(*exit_code) + "\n\n");
+        exit_delivered = true;
+        detach_locked();
+      }
+
+      void
+      append_output(std::string_view bytes) {
+        std::lock_guard lock { mu };
+        replay.append(bytes);
+        if (replay.size() > kReplayBytes) {
+          const auto drop = replay.size() - kReplayBytes;
+          replay.erase(0, drop);
+          replay_start += drop;
+        }
+        send_locked("event: data\nid: " + std::to_string(end_offset()) + "\ndata: " + base64(bytes) + "\n\n");
+      }
+
+      void
+      kill() {
+        std::lock_guard lock { mu };
+        if (killed) return;
+        killed = true;
+#ifdef _WIN32
+        if (!job || !TerminateJobObject(job, 1)) {
+          if (process) TerminateProcess(process, 1);
+        }
+#endif
+      }
+    };
+
+    struct registry_t {
+      std::mutex mu;
+      std::map<std::string, std::shared_ptr<session_t>> sessions;
+      paired_fn is_paired;
+      std::condition_variable wake;
+      bool stopping = false;
+      std::thread housekeeper;
+    };
+
+    registry_t &
+    registry() {
+      static registry_t r;
+      return r;
+    }
+
+    std::shared_ptr<session_t>
+    find_session(const std::string &id, const std::string &client_uuid) {
+      auto &r = registry();
+      std::lock_guard lock { r.mu };
+      const auto it = r.sessions.find(id);
+      if (it == r.sessions.end() || it->second->client_uuid != client_uuid) return nullptr;
+      return it->second;
+    }
+
+#ifdef _WIN32
+    /// Read the shell's output until the pseudoconsole closes, then report the exit.
+    void
+    pump_output(std::shared_ptr<session_t> session) {
+      std::string buffer(16 * 1024, '\0');
+      DWORD read = 0;
+      while (ReadFile(session->output, buffer.data(), static_cast<DWORD>(buffer.size()), &read, nullptr) && read) {
+        session->append_output(std::string_view { buffer.data(), read });
+      }
+
+      std::lock_guard lock { session->mu };
+      session->exit_code = session->process_exit.load();
+      session->exited_at = clock_t::now();
+      BOOST_LOG(info) << "Terminal: session "sv << session->id.substr(0, 8) << " ended with code "sv << *session->exit_code;
+      session->send_exit_locked();
+    }
+
+    /// Wait for the shell to exit, then close the pseudoconsole so pump_output sees EOF.
+    void
+    wait_exit(std::shared_ptr<session_t> session) {
+      WaitForSingleObject(session->process, INFINITE);
+      DWORD code = 0;
+      GetExitCodeProcess(session->process, &code);
+      session->process_exit = code;
+      pty_t pty;
+      {
+        std::lock_guard lock { session->mu };
+        pty = std::exchange(session->pty, nullptr);
+      }
+      // Outside the lock: closing waits for pump_output to drain the output.
+      conpty().close(pty);
+    }
+
+    struct spawn_error_t {
+      web::StatusCode status;
+      std::string error;
+    };
+
+    std::variant<std::shared_ptr<session_t>, spawn_error_t>
+    spawn(const std::string &client_uuid, dims_t dims) {
+      const auto &api = conpty();
+      if (!api.create) return spawn_error_t { web::StatusCode::service_unavailable, "unsupported" };
+
+      HANDLE token = nullptr;
+      if (platf::is_running_as_system()) {
+        token = platf::retrieve_users_token(config::nvhttp.remote_terminal_elevated);
+        if (!token) return spawn_error_t { web::StatusCode::service_unavailable, "no_user" };
+      }
+      auto token_guard = util::fail_guard([&token] { close_handle(token); });
+
+      auto session = std::make_shared<session_t>();
+      session->id = random_id();
+      session->client_uuid = client_uuid;
+      if (session->id.empty()) return spawn_error_t { web::StatusCode::internal_server_error, "random_failed" };
+
+      HANDLE pty_input = nullptr, pty_output = nullptr;
+      if (!CreatePipe(&pty_input, &session->input, nullptr, 0) || !CreatePipe(&session->output, &pty_output, nullptr, 0)) {
+        close_handle(pty_input);
+        close_handle(pty_output);
+        return spawn_error_t { web::StatusCode::internal_server_error, "pipe_failed" };
+      }
+      const HRESULT hr = api.create(COORD { dims.cols, dims.rows }, pty_input, pty_output, 0, &session->pty);
+      // The pseudoconsole holds its own references to its ends of the pipes.
+      close_handle(pty_input);
+      close_handle(pty_output);
+      if (FAILED(hr)) {
+        BOOST_LOG(error) << "Terminal: CreatePseudoConsole failed: 0x"sv << util::hex(hr).to_string_view();
+        return spawn_error_t { web::StatusCode::internal_server_error, "pseudoconsole_failed" };
+      }
+      auto pty_guard = util::fail_guard([&] {
+        api.close(session->pty);
+        session->pty = nullptr;
+      });
+
+      SIZE_T attr_size = 0;
+      InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+      std::vector<std::uint8_t> attr_storage(attr_size);
+      auto attrs = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_storage.data());
+      if (!InitializeProcThreadAttributeList(attrs, 1, 0, &attr_size)) {
+        return spawn_error_t { web::StatusCode::internal_server_error, "attributes_failed" };
+      }
+      auto attr_guard = util::fail_guard([attrs] { DeleteProcThreadAttributeList(attrs); });
+      if (!UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, session->pty, sizeof(session->pty), nullptr, nullptr)) {
+        return spawn_error_t { web::StatusCode::internal_server_error, "attributes_failed" };
+      }
+
+      STARTUPINFOEXW startup {};
+      startup.StartupInfo.cb = sizeof(startup);
+      // Without null std handles the shell would inherit Sunshine's own
+      // (redirected) handles instead of attaching to the pseudoconsole.
+      startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+      startup.lpAttributeList = attrs;
+
+      void *environment = nullptr;
+      std::wstring profile_dir;
+      if (token) {
+        if (!CreateEnvironmentBlock(&environment, token, FALSE)) environment = nullptr;
+        DWORD length = 0;
+        GetUserProfileDirectoryW(token, nullptr, &length);
+        if (length) {
+          profile_dir.resize(length);
+          if (GetUserProfileDirectoryW(token, profile_dir.data(), &length))
+            profile_dir.resize(wcslen(profile_dir.c_str()));
+          else
+            profile_dir.clear();
+        }
+      }
+      auto env_guard = util::fail_guard([environment] {
+        if (environment) DestroyEnvironmentBlock(environment);
+      });
+
+      std::wstring command = platf::from_utf8(config::nvhttp.remote_terminal_command);
+      if (command.empty()) command = L"powershell.exe -NoLogo";
+
+      session->job = CreateJobObjectW(nullptr, nullptr);
+      if (session->job) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits {};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(session->job, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
+      }
+
+      const DWORD flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | (environment ? CREATE_UNICODE_ENVIRONMENT : 0);
+      const wchar_t *cwd = profile_dir.empty() ? nullptr : profile_dir.c_str();
+      PROCESS_INFORMATION process {};
+      const BOOL created = token ?
+                             CreateProcessAsUserW(token, nullptr, command.data(), nullptr, nullptr, FALSE, flags, environment, cwd, &startup.StartupInfo, &process) :
+                             CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, flags, environment, cwd, &startup.StartupInfo, &process);
+      if (!created) {
+        const auto error = GetLastError();
+        BOOST_LOG(error) << "Terminal: could not start ["sv << config::nvhttp.remote_terminal_command << "]: "sv << error;
+        return spawn_error_t { web::StatusCode::internal_server_error, "spawn_failed" };
+      }
+      if (session->job && !AssignProcessToJobObject(session->job, process.hProcess)) {
+        BOOST_LOG(warning) << "Terminal: could not put the shell in its job: "sv << GetLastError();
+      }
+      ResumeThread(process.hThread);
+      CloseHandle(process.hThread);
+      session->process = process.hProcess;
+      pty_guard.disable();
+
+      std::thread(pump_output, session).detach();
+      std::thread(wait_exit, session).detach();
+      return session;
+    }
+#endif
+
+    void
+    housekeeping() {
+      auto &r = registry();
+      std::unique_lock lock { r.mu };
+      while (!r.stopping) {
+        r.wake.wait_for(lock, kHousekeeping);
+        if (r.stopping) break;
+
+        const auto now = clock_t::now();
+        for (auto it = r.sessions.begin(); it != r.sessions.end();) {
+          auto &session = it->second;
+          if (r.is_paired && !r.is_paired(session->client_uuid)) {
+            BOOST_LOG(info) << "Terminal: ending session "sv << session->id.substr(0, 8) << ", its client is no longer paired"sv;
+            session->kill();
+          }
+
+          bool erase = false;
+          bool idle = false;
+          {
+            std::lock_guard session_lock { session->mu };
+            if (session->reader && session->reader->closed()) session->detach_locked();
+            if (session->exit_code) {
+              erase = session->exit_delivered || now - session->exited_at > kExitedLifetime;
+            }
+            else if (!session->reader) {
+              idle = !session->killed && now - session->detached_since > kDetachedLifetime;
+            }
+            else if (now - session->last_keepalive >= kKeepalive) {
+              session->last_keepalive = now;
+              session->send_locked(": keepalive
+
+");
+            }
+          }
+          if (idle) {
+            BOOST_LOG(info) << "Terminal: ending session "sv << session->id.substr(0, 8) << ", nobody has read it for 30 minutes"sv;
+            session->kill();
+          }
+          it = erase ? r.sessions.erase(it) : std::next(it);
+        }
+      }
+    }
+
+    bool
+    authorize(const resp_https_t &resp, const req_https_t &req, bool require_enabled = true) {
+      const auto &r = registry();
+      if (req->client_uuid.empty() || !r.is_paired || !r.is_paired(req->client_uuid)) {
+        reply_error(resp, web::StatusCode::unauthorized, "pairing_required");
+        return false;
+      }
+      if (require_enabled && !config::nvhttp.remote_terminal_enabled) {
+        reply_error(resp, web::StatusCode::forbidden, "disabled");
+        return false;
+      }
+      return true;
+    }
+
+    void
+    capability(resp_https_t resp, req_https_t req) {
+      if (!authorize(resp, req, false)) return;
+      const bool enabled = config::nvhttp.remote_terminal_enabled;
+      const bool available = enabled && supported();
+      reply(resp, web::StatusCode::ok, nlohmann::json {
+                                         { "version", 1 },
+                                         { "enabled", enabled },
+                                         { "available", available },
+                                         { "reason", !enabled ? "disabled" : available ? "ready" :
+                                                                                         "unsupported" },
+                                       });
+    }
+
+    void
+    create(resp_https_t resp, req_https_t req) {
+      if (!authorize(resp, req)) return;
+      const auto dims = parse_dims(req->content.string());
+      if (!dims) return reply_error(resp, web::StatusCode::bad_request, "bad_size");
+
+      auto &r = registry();
+      {
+        std::lock_guard lock { r.mu };
+        const auto mine = std::count_if(r.sessions.begin(), r.sessions.end(), [&](const auto &entry) {
+          return entry.second->client_uuid == req->client_uuid;
+        });
+        if (r.sessions.size() >= kMaxSessions || static_cast<std::size_t>(mine) >= kMaxSessionsPerClient) {
+          return reply_error(resp, web::StatusCode::too_many_requests, "too_many_sessions");
+        }
+      }
+
+#ifdef _WIN32
+      auto result = spawn(req->client_uuid, *dims);
+      if (auto *error = std::get_if<spawn_error_t>(&result)) {
+        return reply_error(resp, error->status, error->error);
+      }
+      auto session = std::get<std::shared_ptr<session_t>>(std::move(result));
+      {
+        std::lock_guard lock { r.mu };
+        r.sessions.emplace(session->id, session);
+      }
+      BOOST_LOG(info) << "Terminal: started session "sv << session->id.substr(0, 8) << " ("sv << dims->cols << 'x' << dims->rows << ')';
+      reply(resp, web::StatusCode::created, nlohmann::json { { "id", session->id } });
+#else
+      reply_error(resp, web::StatusCode::service_unavailable, "unsupported");
+#endif
+    }
+
+    void
+    output(resp_https_t resp, req_https_t req) {
+      if (!authorize(resp, req)) return;
+      auto session = find_session(req->path_match[1].str(), req->client_uuid);
+      if (!session) return reply_error(resp, web::StatusCode::not_found, "no_session");
+
+      std::uint64_t offset = 0;
+      const auto args = req->parse_query_string();
+      if (const auto it = args.find("offset"); it != args.end()) {
+        try {
+          offset = std::stoull(it->second);
+        }
+        catch (...) {
+          return reply_error(resp, web::StatusCode::bad_request, "bad_offset");
+        }
+      }
+
+      std::lock_guard lock { session->mu };
+      if (session->reader) {
+        // A newer stream wins: the old one is from a connection that dropped.
+        session->detach_locked();
+      }
+      resp->close_connection_after_response = true;
+      resp->write(web::CaseInsensitiveMultimap {
+        { "Content-Type", "text/event-stream" },
+        { "Cache-Control", "no-cache" },
+        { "X-Accel-Buffering", "no" },
+      });
+      resp->send();
+      session->reader = std::move(resp);
+      session->last_keepalive = clock_t::now();
+
+      const auto start = std::clamp(offset, session->replay_start, session->end_offset());
+      session->send_locked("event: start\ndata: " + std::to_string(start) + "\n\n");
+      if (start < session->end_offset()) {
+        const auto pending = std::string_view { session->replay }.substr(start - session->replay_start);
+        session->send_locked("event: data\nid: " + std::to_string(session->end_offset()) + "\ndata: " + base64(pending) + "\n\n");
+      }
+      session->send_exit_locked();
+    }
+
+    void
+    input(resp_https_t resp, req_https_t req) {
+      if (!authorize(resp, req)) return;
+      auto session = find_session(req->path_match[1].str(), req->client_uuid);
+      if (!session) return reply_error(resp, web::StatusCode::not_found, "no_session");
+      const auto bytes = req->content.string();
+      if (bytes.size() > kMaxInputBytes) return reply_error(resp, web::StatusCode::payload_too_large, "too_large");
+
+#ifdef _WIN32
+      std::lock_guard lock { session->input_mu };
+      std::size_t sent = 0;
+      while (sent < bytes.size()) {
+        DWORD written = 0;
+        if (!WriteFile(session->input, bytes.data() + sent, static_cast<DWORD>(bytes.size() - sent), &written, nullptr)) {
+          return reply_error(resp, web::StatusCode::gone, "session_ended");
+        }
+        sent += written;
+      }
+#endif
+      resp->write(web::StatusCode::no_content);
+    }
+
+    void
+    resize(resp_https_t resp, req_https_t req) {
+      if (!authorize(resp, req)) return;
+      auto session = find_session(req->path_match[1].str(), req->client_uuid);
+      if (!session) return reply_error(resp, web::StatusCode::not_found, "no_session");
+      const auto dims = parse_dims(req->content.string());
+      if (!dims) return reply_error(resp, web::StatusCode::bad_request, "bad_size");
+
+#ifdef _WIN32
+      std::lock_guard lock { session->mu };
+      if (session->exit_code || !session->pty) return reply_error(resp, web::StatusCode::gone, "session_ended");
+      conpty().resize(session->pty, COORD { dims->cols, dims->rows });
+#endif
+      resp->write(web::StatusCode::no_content);
+    }
+
+    void
+    remove(resp_https_t resp, req_https_t req) {
+      if (!authorize(resp, req, false)) return;
+      auto session = find_session(req->path_match[1].str(), req->client_uuid);
+      if (!session) return reply_error(resp, web::StatusCode::not_found, "no_session");
+      BOOST_LOG(info) << "Terminal: client closed session "sv << session->id.substr(0, 8);
+      {
+        std::lock_guard lock { session->mu };
+        session->exit_delivered = true;  // the client asked for it; no need to tell it
+        session->detach_locked();
+      }
+      session->kill();
+      resp->write(web::StatusCode::no_content);
+    }
+  }  // namespace
+
+  void
+  register_routes(https_server_t &server, paired_fn is_paired) {
+    auto &r = registry();
+    {
+      std::lock_guard lock { r.mu };
+      r.is_paired = std::move(is_paired);
+      r.stopping = false;
+      if (!r.housekeeper.joinable()) r.housekeeper = std::thread(housekeeping);
+    }
+
+    constexpr auto session_path = "^/api/v1/terminal/sessions/([0-9a-f]{32})"sv;
+    server.resource["^/api/v1/terminal/capability$"]["GET"] = capability;
+    server.resource["^/api/v1/terminal/sessions$"]["POST"] = create;
+    server.resource[std::string { session_path } + "/output$"]["GET"] = output;
+    server.resource[std::string { session_path } + "/input$"]["POST"] = input;
+    server.resource[std::string { session_path } + "/resize$"]["POST"] = resize;
+    server.resource[std::string { session_path } + "$"]["DELETE"] = remove;
+  }
+
+  void
+  stop_all() {
+    auto &r = registry();
+    std::thread housekeeper;
+    std::map<std::string, std::shared_ptr<session_t>> sessions;
+    {
+      std::lock_guard lock { r.mu };
+      r.stopping = true;
+      housekeeper = std::move(r.housekeeper);
+      sessions = std::move(r.sessions);
+      r.sessions.clear();
+    }
+    r.wake.notify_all();
+    if (housekeeper.joinable()) housekeeper.join();
+    for (auto &[id, session] : sessions) {
+      {
+        std::lock_guard lock { session->mu };
+        session->detach_locked();
+      }
+      session->kill();
+    }
+  }
+}  // namespace terminal_api

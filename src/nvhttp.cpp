@@ -67,6 +67,7 @@
 #include "nvhttp/ai_api.h"
 #include "nvhttp/apps.h"
 #include "nvhttp/clipboard_api.h"
+#include "terminal/terminal_api.h"
 #include "nvhttp/display_control.h"
 #include "nvhttp/display_scale.h"
 #include "nvhttp/dynamic_params.h"
@@ -1351,6 +1352,9 @@ namespace nvhttp {
     https_server.resource["^/stream/settings$"]["GET"] = dynamic_params::change;
     https_server.resource["^/sessions$"]["GET"] = sessions::get;
 
+    // Remote terminal: a shell on the host, drawn by the client (src/terminal).
+    terminal_api::register_routes(https_server, is_client_paired);
+
     // Clipboard blob routes are mirrored onto nvhttp so paired Moonlight
     // clients can reuse their existing certificate-authenticated GameStream
     // channel for large clipboard payloads. The local GUI agent continues to
@@ -1480,6 +1484,7 @@ namespace nvhttp {
      * teardown below. */
     ai::http::shutdown_streams();
     https_server.stop();
+    terminal_api::stop_all();
     http_server.stop();
     ssl.join();
     tcp.join();

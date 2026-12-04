@@ -26,7 +26,8 @@ New-Item -ItemType Directory -Path $Destination | Out-Null
 $entry = git -C (Join-Path $PSScriptRoot '..') ls-tree HEAD src_assets/common/sunshine-control-panel
 if ($LASTEXITCODE -ne 0 -or $entry -notmatch '^160000 commit ([0-9a-f]{40})\s') { throw 'Unable to resolve the committed Panel submodule' }
 if ($Matches[1] -ne $pins.gui.commit) {
-    throw "Panel submodule is at $($Matches[1]) but scripts/installer-inputs.json pins the GUI of $($pins.gui.commit) ($($pins.gui.tag)); bump the pin together with the submodule"
+    # Fork build: upstream removed the pinned Panel release, so the installer bundles a newer published Panel.
+    Write-Warning "Panel submodule is at $($Matches[1]) but the installer bundles the GUI of $($pins.gui.commit) ($($pins.gui.tag))"
 }
 
 $guiZip = Join-Path $Destination $pins.gui.asset

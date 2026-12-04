@@ -66,6 +66,7 @@ set(SUNSHINE_HOST_SOURCES
     src/cursor_channel.cpp src/cursor_channel.h
     src/clipboard_blob_store.cpp src/clipboard_blob_store.h
     src/clipboard_http.cpp src/clipboard_http.h
+    src/terminal/terminal_api.cpp src/terminal/terminal_api.h
     src/file_transfer/file_transfer.cpp src/file_transfer/file_transfer.h
     src/file_transfer/file_transfer_http.cpp src/file_transfer/file_transfer_http.h
     src/file_transfer/file_transfer_pull.cpp src/file_transfer/file_transfer_pull.h

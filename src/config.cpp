@@ -587,6 +587,9 @@ namespace config {
     false,  // usb_forwarding_enabled: explicit host opt-in
     0,  // usb_forwarding_port: automatic (main port + 7)
     false,  // usb_wired_streaming_enabled: explicit host opt-in
+    false,  // remote_terminal_enabled: explicit host opt-in
+    "powershell.exe -NoLogo"s,  // remote_terminal_command
+    false,  // remote_terminal_elevated
     {},  // external_ip
     {},  // external_endpoints
     {},  // stun_servers
@@ -1549,6 +1552,9 @@ namespace config {
       BOOST_LOG(warning) << "Ignoring invalid usb_forwarding_port: expected 0 or 1024-65535";
     }
     bool_f(vars, "usb_wired_streaming_enabled", nvhttp.usb_wired_streaming_enabled);
+    bool_f(vars, "remote_terminal_enabled", nvhttp.remote_terminal_enabled);
+    string_f(vars, "remote_terminal_command", nvhttp.remote_terminal_command);
+    bool_f(vars, "remote_terminal_elevated", nvhttp.remote_terminal_elevated);
 
     // Must be run after "file_state"
     config::sunshine.credentials_file = config::nvhttp.file_state;

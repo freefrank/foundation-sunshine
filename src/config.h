@@ -199,6 +199,9 @@ namespace config {
     bool usb_forwarding_enabled;
     std::uint16_t usb_forwarding_port;  // 0: main port + 7; otherwise explicit override
     bool usb_wired_streaming_enabled;  // Windows VoidLink usbmux streaming
+    bool remote_terminal_enabled;  ///< paired clients may open a shell on the host (src/terminal)
+    std::string remote_terminal_command;  ///< the shell a remote terminal runs
+    bool remote_terminal_elevated;  ///< run that shell with the user's administrator token
 
     std::string external_ip;  ///< legacy single public address; external_endpoints wins when both are set
     std::string external_endpoints;  ///< public endpoints, `host[:port]` separated by commas
