@@ -324,6 +324,13 @@ namespace terminal_api {
       return r;
     }
 
+    /// A session that has not been ended; the caller holds the registry lock.
+    bool
+    is_live(session_t &session) {
+      std::lock_guard lock { session.mu };
+      return !session.killed;
+    }
+
     std::shared_ptr<session_t>
     find_session(const std::string &id, const std::string &client_uuid) {
       auto &r = registry();
@@ -560,8 +567,9 @@ namespace terminal_api {
       auto &r = registry();
       {
         std::lock_guard lock { r.mu };
+        // A session ended a moment ago stays until housekeeping collects it; it does not count.
         const auto mine = std::count_if(r.sessions.begin(), r.sessions.end(), [&](const auto &entry) {
-          return entry.second->client_uuid == req->client_uuid;
+          return entry.second->client_uuid == req->client_uuid && is_live(*entry.second);
         });
         if (r.sessions.size() >= kMaxSessions || static_cast<std::size_t>(mine) >= kMaxSessionsPerClient) {
           return reply_error(resp, web::StatusCode::too_many_requests, "too_many_sessions");
@@ -579,7 +587,7 @@ namespace terminal_api {
         // The lowest number this client is not using.
         std::vector<bool> used(kMaxSessions + 2, false);
         for (const auto &[id, other] : r.sessions) {
-          if (other->client_uuid == req->client_uuid && other->number > 0 && static_cast<std::size_t>(other->number) < used.size()) used[other->number] = true;
+          if (other->client_uuid == req->client_uuid && other->number > 0 && static_cast<std::size_t>(other->number) < used.size() && is_live(*other)) used[other->number] = true;
         }
         int number = 1;
         while (static_cast<std::size_t>(number) < used.size() - 1 && used[number]) ++number;
