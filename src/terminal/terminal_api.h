@@ -8,9 +8,13 @@
  * feature stays off until `remote_terminal_enabled = enabled`.
  *
  *   GET    /api/v1/terminal/capability
- *            -> {"version":1,"enabled":bool,"available":bool,"reason":"..."}
+ *            -> {"version":2,"enabled":bool,"available":bool,"reason":"...",
+ *                "detached_minutes":n}
+ *   GET    /api/v1/terminal/sessions            (version 2) this client's shells
+ *            -> {"sessions":[{"id","number","title","created","cols","rows",
+ *                             "attached":bool,"exited":bool}]}
  *   POST   /api/v1/terminal/sessions            {"cols":80,"rows":24}
- *            -> 201 {"id":"<hex>"}
+ *            -> 201 {"id":"<hex>","number":n}
  *   GET    /api/v1/terminal/sessions/<id>/output?offset=<n>
  *            -> text/event-stream; replays buffered output from byte offset n:
  *               event: start   data: <first offset sent>
@@ -20,8 +24,10 @@
  *   POST   /api/v1/terminal/sessions/<id>/resize  {"cols":120,"rows":40}
  *   DELETE /api/v1/terminal/sessions/<id>
  *
- * A session outlives its output stream for a while, so a client whose network
- * drops can reattach with the last offset it saw and lose nothing.
+ * A session outlives its output stream (`remote_terminal_detached_minutes`,
+ * default a day; 0 keeps it until Sunshine stops), so a client can leave and
+ * come back, or reattach after a network drop with the last offset it saw.
+ * A client reattaching from scratch can resize to make ConPTY repaint the screen.
  */
 #pragma once
 

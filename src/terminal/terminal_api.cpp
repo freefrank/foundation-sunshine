@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <atomic>
 #include <cstdint>
+#include <ctime>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -37,11 +38,12 @@ using namespace std::literals;
 
 namespace terminal_api {
   namespace {
-    constexpr std::size_t kMaxSessionsPerClient = 4;
-    constexpr std::size_t kMaxSessions = 8;
+    constexpr std::size_t kMaxSessionsPerClient = 8;
+    constexpr std::size_t kMaxSessions = 16;
     constexpr std::size_t kReplayBytes = 1 << 20;  ///< output kept so a client can reattach
+    constexpr std::size_t kReplayChunk = 48 * 1024;  ///< replay goes out in pieces; each write must finish within the stream timeout
+    constexpr std::size_t kMaxTitle = 200;
     constexpr std::size_t kMaxInputBytes = 64 * 1024;
-    constexpr auto kDetachedLifetime = 30min;  ///< a shell nobody reads from is ended after this
     constexpr auto kExitedLifetime = 1min;  ///< how long an exit waits to be collected
     constexpr auto kKeepalive = 15s;
     constexpr auto kHousekeeping = 5s;
@@ -159,8 +161,13 @@ namespace terminal_api {
     struct session_t {
       std::string id;
       std::string client_uuid;
+      int number = 0;  ///< 1, 2, ... per client, so a client can label its shells
+      std::int64_t created = 0;  ///< unix time
 
       std::mutex mu;  ///< guards everything below it
+      dims_t dims {};
+      std::string title;  ///< the last window title the shell set (OSC 0/2)
+      std::string title_tail;  ///< an unfinished title sequence from the previous chunk
       std::string replay;  ///< the last kReplayBytes of output
       std::uint64_t replay_start = 0;  ///< stream offset of replay[0]
       resp_https_t reader;  ///< the attached output stream, if any
@@ -226,9 +233,43 @@ namespace terminal_api {
         detach_locked();
       }
 
+      /// Remember the window title the shell sets; the caller holds `mu`.
+      void
+      scan_title_locked(std::string_view bytes) {
+        std::string text = std::move(title_tail);
+        title_tail.clear();
+        text.append(bytes);
+        std::size_t pos = 0;
+        while ((pos = text.find("\x1b]", pos)) != std::string::npos) {
+          if (pos + 4 > text.size()) break;  // unfinished: keep it for the next chunk
+          const char kind = text[pos + 2];
+          if ((kind != '0' && kind != '2') || text[pos + 3] != ';') {
+            pos += 2;
+            continue;
+          }
+          const auto end = text.find_first_of("\x07\x1b", pos + 4);
+          if (end == std::string::npos) {
+            if (text.size() - pos > 1024) {  // not a title after all
+              pos += 2;
+              continue;
+            }
+            break;
+          }
+          title = text.substr(pos + 4, std::min(end - pos - 4, kMaxTitle));
+          pos = end;
+        }
+        if (pos != std::string::npos && pos < text.size()) {
+          title_tail = text.substr(pos);
+        }
+        else if (!text.empty() && text.back() == '\x1b') {
+          title_tail = "\x1b";
+        }
+      }
+
       void
       append_output(std::string_view bytes) {
         std::lock_guard lock { mu };
+        scan_title_locked(bytes);
         replay.append(bytes);
         if (replay.size() > kReplayBytes) {
           const auto drop = replay.size() - kReplayBytes;
@@ -268,6 +309,14 @@ namespace terminal_api {
         if (housekeeper.joinable()) housekeeper.join();
       }
     };
+
+    /// How long a shell nobody is attached to keeps running; nullopt keeps it until Sunshine stops.
+    std::optional<std::chrono::minutes>
+    detached_lifetime() {
+      const int minutes = config::nvhttp.remote_terminal_detached_minutes;
+      if (minutes <= 0) return std::nullopt;
+      return std::chrono::minutes { minutes };
+    }
 
     registry_t &
     registry() {
@@ -455,7 +504,8 @@ namespace terminal_api {
               erase = session->exit_delivered || now - session->exited_at > kExitedLifetime;
             }
             else if (!session->reader) {
-              idle = !session->killed && now - session->detached_since > kDetachedLifetime;
+              const auto lifetime = detached_lifetime();
+              idle = lifetime && !session->killed && now - session->detached_since > *lifetime;
             }
             else if (now - session->last_keepalive >= kKeepalive) {
               session->last_keepalive = now;
@@ -463,7 +513,8 @@ namespace terminal_api {
             }
           }
           if (idle) {
-            BOOST_LOG(info) << "Terminal: ending session "sv << session->id.substr(0, 8) << ", nobody has read it for 30 minutes"sv;
+            BOOST_LOG(info) << "Terminal: ending session "sv << session->id.substr(0, 8) << ", nobody has attached for "sv
+                            << config::nvhttp.remote_terminal_detached_minutes << " minutes"sv;
             session->kill();
           }
           it = erase ? r.sessions.erase(it) : std::next(it);
@@ -491,9 +542,10 @@ namespace terminal_api {
       const bool enabled = config::nvhttp.remote_terminal_enabled;
       const bool available = enabled && supported();
       reply(resp, web::StatusCode::ok, nlohmann::json {
-                                         { "version", 1 },
+                                         { "version", 2 },
                                          { "enabled", enabled },
                                          { "available", available },
+                                         { "detached_minutes", config::nvhttp.remote_terminal_detached_minutes },
                                          { "reason", !enabled ? "disabled" : available ? "ready" :
                                                                                          "unsupported" },
                                        });
@@ -524,13 +576,53 @@ namespace terminal_api {
       auto session = std::get<std::shared_ptr<session_t>>(std::move(result));
       {
         std::lock_guard lock { r.mu };
+        // The lowest number this client is not using.
+        std::vector<bool> used(kMaxSessions + 2, false);
+        for (const auto &[id, other] : r.sessions) {
+          if (other->client_uuid == req->client_uuid && other->number > 0 && static_cast<std::size_t>(other->number) < used.size()) used[other->number] = true;
+        }
+        int number = 1;
+        while (static_cast<std::size_t>(number) < used.size() - 1 && used[number]) ++number;
+        session->number = number;
+        session->created = static_cast<std::int64_t>(std::time(nullptr));
+        {
+          std::lock_guard session_lock { session->mu };
+          session->dims = *dims;
+        }
         r.sessions.emplace(session->id, session);
       }
       BOOST_LOG(info) << "Terminal: started session "sv << session->id.substr(0, 8) << " ("sv << dims->cols << 'x' << dims->rows << ')';
-      reply(resp, web::StatusCode::created, nlohmann::json { { "id", session->id } });
+      reply(resp, web::StatusCode::created, nlohmann::json { { "id", session->id }, { "number", session->number } });
 #else
       reply_error(resp, web::StatusCode::service_unavailable, "unsupported");
 #endif
+    }
+
+    void
+    list(resp_https_t resp, req_https_t req) {
+      if (!authorize(resp, req)) return;
+      auto sessions = nlohmann::json::array();
+      auto &r = registry();
+      {
+        std::lock_guard lock { r.mu };
+        for (const auto &[id, session] : r.sessions) {
+          if (session->client_uuid != req->client_uuid) continue;
+          std::lock_guard session_lock { session->mu };
+          if (session->killed) continue;
+          sessions.push_back({
+            { "id", session->id },
+            { "number", session->number },
+            { "title", session->title },
+            { "created", session->created },
+            { "cols", session->dims.cols },
+            { "rows", session->dims.rows },
+            { "attached", session->reader_alive() },
+            { "exited", session->exit_code.has_value() },
+          });
+        }
+      }
+      std::sort(sessions.begin(), sessions.end(), [](const auto &a, const auto &b) { return a["number"].template get<int>() < b["number"].template get<int>(); });
+      reply(resp, web::StatusCode::ok, nlohmann::json { { "sessions", std::move(sessions) } });
     }
 
     void
@@ -565,11 +657,17 @@ namespace terminal_api {
       session->reader = std::move(resp);
       session->last_keepalive = steady_t::now();
 
-      const auto start = std::clamp(offset, session->replay_start, session->end_offset());
+      auto start = std::clamp(offset, session->replay_start, session->end_offset());
+      if (start == session->replay_start && session->replay_start > 0) {
+        // Older output was dropped, so the buffer starts mid-line, maybe mid-sequence; skip to the next line.
+        const auto newline = session->replay.find('\n');
+        if (newline != std::string::npos && newline < 4096) start += newline + 1;
+      }
       session->send_locked("event: start\ndata: " + std::to_string(start) + "\n\n");
-      if (start < session->end_offset()) {
-        const auto pending = std::string_view { session->replay }.substr(start - session->replay_start);
-        session->send_locked("event: data\nid: " + std::to_string(session->end_offset()) + "\ndata: " + base64(pending) + "\n\n");
+      while (start < session->end_offset() && session->reader_alive()) {
+        const auto piece = std::string_view { session->replay }.substr(start - session->replay_start, kReplayChunk);
+        start += piece.size();
+        session->send_locked("event: data\nid: " + std::to_string(start) + "\ndata: " + base64(piece) + "\n\n");
       }
       session->send_exit_locked();
     }
@@ -608,6 +706,7 @@ namespace terminal_api {
       std::lock_guard lock { session->mu };
       if (session->exit_code || !session->pty) return reply_error(resp, web::StatusCode::gone, "session_ended");
       conpty().resize(session->pty, COORD { dims->cols, dims->rows });
+      session->dims = *dims;
 #endif
       resp->write(web::StatusCode::no_content);
     }
@@ -640,6 +739,7 @@ namespace terminal_api {
 
     constexpr auto session_path = "^/api/v1/terminal/sessions/([0-9a-f]{32})"sv;
     server.resource["^/api/v1/terminal/capability$"]["GET"] = capability;
+    server.resource["^/api/v1/terminal/sessions$"]["GET"] = list;
     server.resource["^/api/v1/terminal/sessions$"]["POST"] = create;
     server.resource[std::string { session_path } + "/output$"]["GET"] = output;
     server.resource[std::string { session_path } + "/input$"]["POST"] = input;

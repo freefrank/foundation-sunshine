@@ -202,6 +202,7 @@ namespace config {
     bool remote_terminal_enabled;  ///< paired clients may open a shell on the host (src/terminal)
     std::string remote_terminal_command;  ///< the shell a remote terminal runs
     bool remote_terminal_elevated;  ///< run that shell with the user's administrator token
+    int remote_terminal_detached_minutes;  ///< a shell nobody is attached to ends after this; 0 keeps it until Sunshine stops
 
     std::string external_ip;  ///< legacy single public address; external_endpoints wins when both are set
     std::string external_endpoints;  ///< public endpoints, `host[:port]` separated by commas

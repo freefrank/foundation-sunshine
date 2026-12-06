@@ -590,6 +590,7 @@ namespace config {
     false,  // remote_terminal_enabled: explicit host opt-in
     "powershell.exe -NoLogo"s,  // remote_terminal_command
     false,  // remote_terminal_elevated
+    1440,  // remote_terminal_detached_minutes: one day
     {},  // external_ip
     {},  // external_endpoints
     {},  // stun_servers
@@ -1555,6 +1556,7 @@ namespace config {
     bool_f(vars, "remote_terminal_enabled", nvhttp.remote_terminal_enabled);
     string_f(vars, "remote_terminal_command", nvhttp.remote_terminal_command);
     bool_f(vars, "remote_terminal_elevated", nvhttp.remote_terminal_elevated);
+    int_between_f(vars, "remote_terminal_detached_minutes", nvhttp.remote_terminal_detached_minutes, { 0, 525600 });
 
     // Must be run after "file_state"
     config::sunshine.credentials_file = config::nvhttp.file_state;
