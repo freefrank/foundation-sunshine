@@ -439,6 +439,10 @@ namespace terminal_api {
       std::wstring command = L"\"" + conhost + L"\" --headless --width " + std::to_wstring(dims.cols) +
                              L" --height " + std::to_wstring(dims.rows) + L" --signal " + signal_arg + L" -- " + shell;
 
+      // conhost would title the console with its own path; name it after the shell instead.
+      std::wstring title = shell.front() == L'"' ? shell.substr(1, shell.find(L'"', 1) - 1) : shell.substr(0, shell.find(L' '));
+      startup.StartupInfo.lpTitle = title.data();
+
       session->job = CreateJobObjectW(nullptr, nullptr);
       if (session->job) {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits {};
