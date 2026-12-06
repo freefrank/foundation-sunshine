@@ -1556,7 +1556,9 @@ namespace config {
     bool_f(vars, "remote_terminal_enabled", nvhttp.remote_terminal_enabled);
     string_f(vars, "remote_terminal_command", nvhttp.remote_terminal_command);
     bool_f(vars, "remote_terminal_elevated", nvhttp.remote_terminal_elevated);
-    int_between_f(vars, "remote_terminal_detached_minutes", nvhttp.remote_terminal_detached_minutes, { 0, 525600 });
+    // Config file only (no Web UI field): 0 keeps a detached shell until Sunshine stops, at most a year.
+    int_f(vars, "remote_terminal_detached_minutes", nvhttp.remote_terminal_detached_minutes);
+    nvhttp.remote_terminal_detached_minutes = std::clamp(nvhttp.remote_terminal_detached_minutes, 0, 525600);
 
     // Must be run after "file_state"
     config::sunshine.credentials_file = config::nvhttp.file_state;
