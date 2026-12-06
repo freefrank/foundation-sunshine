@@ -2,8 +2,9 @@
  * @file src/terminal/terminal_api.h
  * @brief Remote terminal for paired clients over the nvhttp HTTPS port.
  *
- * The host runs a shell in a Windows pseudoconsole (ConPTY) as the signed-in
- * console user and relays its bytes; the client draws the terminal itself.
+ * The host runs a shell in a headless conhost (Windows' pseudoconsole host),
+ * both as the signed-in console user, and relays its bytes; the client draws
+ * the terminal itself.
  * Every route sits behind nvhttp's paired-client certificate check, and the
  * feature stays off until `remote_terminal_enabled = enabled`.
  *
@@ -27,7 +28,7 @@
  * A session outlives its output stream (`remote_terminal_detached_minutes`,
  * default a day; 0 keeps it until Sunshine stops), so a client can leave and
  * come back, or reattach after a network drop with the last offset it saw.
- * A client reattaching from scratch can resize to make ConPTY repaint the screen.
+ * A client reattaching from scratch can resize to make conhost repaint the screen.
  */
 #pragma once
 

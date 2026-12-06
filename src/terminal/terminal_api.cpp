@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstdint>
 #include <ctime>
+#include <cwchar>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -109,41 +110,33 @@ namespace terminal_api {
     }
 
 #ifdef _WIN32
-  #ifndef PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE
-    #define PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE ProcThreadAttributeValue(22, FALSE, TRUE, FALSE)
-  #endif
-    // Resolved at run time so the build does not depend on the SDK headers
-    // exposing ConPTY, and an old Windows answers "unsupported" instead of
-    // failing to start.
-    using pty_t = void *;
-    using create_pty_fn = HRESULT(WINAPI *)(COORD, HANDLE, HANDLE, DWORD, pty_t *);
-    using resize_pty_fn = HRESULT(WINAPI *)(pty_t, COORD);
-    using close_pty_fn = void(WINAPI *)(pty_t);
+    // The shell runs in a headless conhost that we start ourselves, with the
+    // user's token, instead of through CreatePseudoConsole. CreatePseudoConsole
+    // would start conhost as Sunshine (SYSTEM), and a console host above the
+    // shell's integrity level refuses calls such as WriteConsoleInput from it:
+    // libuv needs that call to leave line mode, so programs like Claude Code
+    // stopped reading keys after their first raw-mode switch. Win32-OpenSSH
+    // starts conhost the same way.
 
-    struct conpty_api_t {
-      create_pty_fn create = nullptr;
-      resize_pty_fn resize = nullptr;
-      close_pty_fn close = nullptr;
-    };
+    /// conhost's PTY signal for a new size: three little-endian u16, {8, cols, rows}.
+    constexpr std::uint16_t kPtySignalResize = 8;
 
-    const conpty_api_t &
-    conpty() {
-      static const conpty_api_t api = [] {
-        conpty_api_t out;
-        if (auto kernel = GetModuleHandleW(L"kernel32.dll")) {
-          out.create = reinterpret_cast<create_pty_fn>(GetProcAddress(kernel, "CreatePseudoConsole"));
-          out.resize = reinterpret_cast<resize_pty_fn>(GetProcAddress(kernel, "ResizePseudoConsole"));
-          out.close = reinterpret_cast<close_pty_fn>(GetProcAddress(kernel, "ClosePseudoConsole"));
-        }
-        if (!out.create || !out.resize || !out.close) out = {};
-        return out;
-      }();
-      return api;
-    }
-
+    /// Windows 10 1809 is the first conhost with --headless; it is also the first kernel32 with CreatePseudoConsole.
     bool
     supported() {
-      return conpty().create != nullptr;
+      static const bool ok = [] {
+        auto kernel = GetModuleHandleW(L"kernel32.dll");
+        return kernel && GetProcAddress(kernel, "CreatePseudoConsole") != nullptr;
+      }();
+      return ok;
+    }
+
+    std::wstring
+    conhost_path() {
+      wchar_t dir[MAX_PATH] {};
+      const UINT length = GetSystemDirectoryW(dir, MAX_PATH);
+      if (!length || length >= MAX_PATH) return L"C:\\Windows\\System32\\conhost.exe";
+      return std::wstring { dir, length } + L"\\conhost.exe";
     }
 
     void
@@ -180,16 +173,16 @@ namespace terminal_api {
 
 #ifdef _WIN32
       std::mutex input_mu;
-      HANDLE input = nullptr;  ///< our end of the pseudoconsole's input pipe
-      HANDLE output = nullptr;  ///< our end of the pseudoconsole's output pipe
-      HANDLE process = nullptr;
+      HANDLE input = nullptr;  ///< our end of conhost's input pipe
+      HANDLE output = nullptr;  ///< our end of conhost's output pipe
+      HANDLE signal = nullptr;  ///< our end of conhost's signal pipe; closing it shuts conhost down
+      HANDLE process = nullptr;  ///< conhost, the shell's parent
       HANDLE job = nullptr;
-      pty_t pty = nullptr;
-      std::atomic<DWORD> process_exit { 0 };
 
       ~session_t() {
         close_handle(input);
         close_handle(output);
+        close_handle(signal);
         close_handle(process);
         close_handle(job);  // kill-on-close takes down anything the shell left behind
       }
@@ -341,7 +334,7 @@ namespace terminal_api {
     }
 
 #ifdef _WIN32
-    /// Read the shell's output until the pseudoconsole closes, then report the exit.
+    /// Read the shell's output until conhost exits (it does when the shell does), then report the exit.
     void
     pump_output(std::shared_ptr<session_t> session) {
       std::string buffer(16 * 1024, '\0');
@@ -349,28 +342,15 @@ namespace terminal_api {
       while (ReadFile(session->output, buffer.data(), static_cast<DWORD>(buffer.size()), &read, nullptr) && read) {
         session->append_output(std::string_view { buffer.data(), read });
       }
+      DWORD code = 0;
+      WaitForSingleObject(session->process, 5000);
+      GetExitCodeProcess(session->process, &code);
 
       std::lock_guard lock { session->mu };
-      session->exit_code = session->process_exit.load();
+      session->exit_code = code == STILL_ACTIVE ? 0 : code;
       session->exited_at = steady_t::now();
       BOOST_LOG(info) << "Terminal: session "sv << session->id.substr(0, 8) << " ended with code "sv << *session->exit_code;
       session->send_exit_locked();
-    }
-
-    /// Wait for the shell to exit, then close the pseudoconsole so pump_output sees EOF.
-    void
-    wait_exit(std::shared_ptr<session_t> session) {
-      WaitForSingleObject(session->process, INFINITE);
-      DWORD code = 0;
-      GetExitCodeProcess(session->process, &code);
-      session->process_exit = code;
-      pty_t pty;
-      {
-        std::lock_guard lock { session->mu };
-        pty = std::exchange(session->pty, nullptr);
-      }
-      // Outside the lock: closing waits for pump_output to drain the output.
-      conpty().close(pty);
     }
 
     struct spawn_error_t {
@@ -380,8 +360,7 @@ namespace terminal_api {
 
     std::variant<std::shared_ptr<session_t>, spawn_error_t>
     spawn(const std::string &client_uuid, dims_t dims) {
-      const auto &api = conpty();
-      if (!api.create) return spawn_error_t { web::StatusCode::service_unavailable, "unsupported" };
+      if (!supported()) return spawn_error_t { web::StatusCode::service_unavailable, "unsupported" };
 
       HANDLE token = nullptr;
       if (platf::is_running_as_system()) {
@@ -395,25 +374,25 @@ namespace terminal_api {
       session->client_uuid = client_uuid;
       if (session->id.empty()) return spawn_error_t { web::StatusCode::internal_server_error, "random_failed" };
 
-      HANDLE pty_input = nullptr, pty_output = nullptr;
-      if (!CreatePipe(&pty_input, &session->input, nullptr, 0) || !CreatePipe(&session->output, &pty_output, nullptr, 0)) {
-        close_handle(pty_input);
-        close_handle(pty_output);
+      // conhost gets the far ends of three pipes; our ends stay private.
+      SECURITY_ATTRIBUTES inheritable { sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE };
+      HANDLE child_input = nullptr, child_output = nullptr, child_signal = nullptr;
+      auto child_guard = util::fail_guard([&] {
+        close_handle(child_input);
+        close_handle(child_output);
+        close_handle(child_signal);
+      });
+      if (!CreatePipe(&child_input, &session->input, &inheritable, 0) ||
+          !CreatePipe(&session->output, &child_output, &inheritable, 0) ||
+          !CreatePipe(&child_signal, &session->signal, &inheritable, 0)) {
         return spawn_error_t { web::StatusCode::internal_server_error, "pipe_failed" };
       }
-      const HRESULT hr = api.create(COORD { dims.cols, dims.rows }, pty_input, pty_output, 0, &session->pty);
-      // The pseudoconsole holds its own references to its ends of the pipes.
-      close_handle(pty_input);
-      close_handle(pty_output);
-      if (FAILED(hr)) {
-        BOOST_LOG(error) << "Terminal: CreatePseudoConsole failed: 0x"sv << util::hex(hr).to_string_view();
-        return spawn_error_t { web::StatusCode::internal_server_error, "pseudoconsole_failed" };
+      for (HANDLE ours : { session->input, session->output, session->signal }) {
+        SetHandleInformation(ours, HANDLE_FLAG_INHERIT, 0);
       }
-      auto pty_guard = util::fail_guard([&] {
-        api.close(session->pty);
-        session->pty = nullptr;
-      });
 
+      // Only these three handles are inherited, whatever else Sunshine has open.
+      HANDLE inherited[] { child_input, child_output, child_signal };
       SIZE_T attr_size = 0;
       InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
       std::vector<std::uint8_t> attr_storage(attr_size);
@@ -422,15 +401,16 @@ namespace terminal_api {
         return spawn_error_t { web::StatusCode::internal_server_error, "attributes_failed" };
       }
       auto attr_guard = util::fail_guard([attrs] { DeleteProcThreadAttributeList(attrs); });
-      if (!UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, session->pty, sizeof(session->pty), nullptr, nullptr)) {
+      if (!UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited, sizeof(inherited), nullptr, nullptr)) {
         return spawn_error_t { web::StatusCode::internal_server_error, "attributes_failed" };
       }
 
       STARTUPINFOEXW startup {};
       startup.StartupInfo.cb = sizeof(startup);
-      // Without null std handles the shell would inherit Sunshine's own
-      // (redirected) handles instead of attaching to the pseudoconsole.
       startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+      startup.StartupInfo.hStdInput = child_input;
+      startup.StartupInfo.hStdOutput = child_output;
+      startup.StartupInfo.hStdError = child_output;
       startup.lpAttributeList = attrs;
 
       void *environment = nullptr;
@@ -451,8 +431,13 @@ namespace terminal_api {
         if (environment) DestroyEnvironmentBlock(environment);
       });
 
-      std::wstring command = platf::from_utf8(config::nvhttp.remote_terminal_command);
-      if (command.empty()) command = L"powershell.exe -NoLogo";
+      std::wstring shell = platf::from_utf8(config::nvhttp.remote_terminal_command);
+      if (shell.empty()) shell = L"powershell.exe -NoLogo";
+      const auto conhost = conhost_path();
+      wchar_t signal_arg[32] {};
+      swprintf(signal_arg, 32, L"0x%llx", static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(child_signal)));
+      std::wstring command = L"\"" + conhost + L"\" --headless --width " + std::to_wstring(dims.cols) +
+                             L" --height " + std::to_wstring(dims.rows) + L" --signal " + signal_arg + L" -- " + shell;
 
       session->job = CreateJobObjectW(nullptr, nullptr);
       if (session->job) {
@@ -461,12 +446,12 @@ namespace terminal_api {
         SetInformationJobObject(session->job, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
       }
 
-      const DWORD flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | (environment ? CREATE_UNICODE_ENVIRONMENT : 0);
+      const DWORD flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NO_WINDOW | (environment ? CREATE_UNICODE_ENVIRONMENT : 0);
       const wchar_t *cwd = profile_dir.empty() ? nullptr : profile_dir.c_str();
       PROCESS_INFORMATION process {};
       const BOOL created = token ?
-                             CreateProcessAsUserW(token, nullptr, command.data(), nullptr, nullptr, FALSE, flags, environment, cwd, &startup.StartupInfo, &process) :
-                             CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, flags, environment, cwd, &startup.StartupInfo, &process);
+                             CreateProcessAsUserW(token, conhost.c_str(), command.data(), nullptr, nullptr, TRUE, flags, environment, cwd, &startup.StartupInfo, &process) :
+                             CreateProcessW(conhost.c_str(), command.data(), nullptr, nullptr, TRUE, flags, environment, cwd, &startup.StartupInfo, &process);
       if (!created) {
         const auto last_error = GetLastError();
         BOOST_LOG(error) << "Terminal: could not start ["sv << config::nvhttp.remote_terminal_command << "]: "sv << last_error;
@@ -478,10 +463,9 @@ namespace terminal_api {
       ResumeThread(process.hThread);
       CloseHandle(process.hThread);
       session->process = process.hProcess;
-      pty_guard.disable();
+      // conhost has its copies; without ours, the output pipe ends when conhost does.
 
       std::thread(pump_output, session).detach();
-      std::thread(wait_exit, session).detach();
       return session;
     }
 #endif
@@ -712,8 +696,10 @@ namespace terminal_api {
 
 #ifdef _WIN32
       std::lock_guard lock { session->mu };
-      if (session->exit_code || !session->pty) return reply_error(resp, web::StatusCode::gone, "session_ended");
-      conpty().resize(session->pty, COORD { dims->cols, dims->rows });
+      if (session->exit_code || !session->signal) return reply_error(resp, web::StatusCode::gone, "session_ended");
+      const std::uint16_t packet[3] { kPtySignalResize, static_cast<std::uint16_t>(dims->cols), static_cast<std::uint16_t>(dims->rows) };
+      DWORD written = 0;
+      WriteFile(session->signal, packet, sizeof(packet), &written, nullptr);
       session->dims = *dims;
 #endif
       resp->write(web::StatusCode::no_content);
