@@ -419,6 +419,19 @@
     "cover_status_poster": "Same as portrait"
   },
   "config": {
+    "vdd_privacy_screen": "Show artwork on physical displays",
+    "vdd_privacy_screen_desc": "When streaming only the virtual display, this setting applies if the client follows the host setting or leaves the mode unspecified. On shows the selected artwork on physical screens and filters ordinary local keyboard and mouse input. Off turns the screens off. Press Ctrl+Alt+Del on the host to take control.",
+    "vdd_privacy_image": "Privacy screen artwork",
+    "vdd_privacy_sunrise": "Sunrise at Sea",
+    "vdd_privacy_night_shift": "Midnight Radio",
+    "vdd_privacy_paper_plane": "Paper Plane",
+    "vdd_privacy_door_hanger": "Do Not Disturb · Door Hanger",
+    "vdd_privacy_pixel_den": "Do Not Disturb · Pixel Den",
+    "vdd_privacy_arcade_comic": "Do Not Disturb · Arcade Comic",
+    "vdd_privacy_custom": "Choose a host image…",
+    "vdd_privacy_path_help": "Enter the path to an image file on the Sunshine host.",
+    "vdd_privacy_setup": "Exclusive virtual display streaming",
+    "vdd_privacy_applied": "Virtual display streaming is configured. Save to apply.",
     "adapter_name": "Adapter name",
     "adapter_name_desc_linux_1": "Manually specify a GPU to use for capture.",
     "adapter_name_desc_linux_2": "to find all devices capable of VAAPI",
@@ -1435,6 +1448,10 @@
     "vb_cable_err_failed": "That did not work: VB-CABLE is still unavailable. Open Device Manager to look, or install it manually."
   },
   "connections": {
+    "remote_enrollment_approve": "Approve remote access",
+    "remote_enrollment_expired": "The request is no longer valid. Check the new code on the client and try again.",
+    "remote_enrollment_title": "Approve remote access for {name}",
+    "remote_enrollment_body": "Check that the phone shows {code}. Approving allows this device to connect remotely and may interrupt remote streams.",
     "waiting_client": "Waiting for the client's PIN",
     "pairing": "Pairing…",
     "action_done": "Client action completed.",

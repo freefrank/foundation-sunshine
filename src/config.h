@@ -54,6 +54,8 @@ namespace config {
     bool vdd_reuse;
     /** Automatically validate and expose Vulkan HDR colorspaces for HDR VDD sessions. */
     bool vdd_vulkan_hdr_bridge;
+    bool vdd_privacy_screen;
+    std::string vdd_privacy_image;
 
     struct {
       int preset;
@@ -203,6 +205,11 @@ namespace config {
     std::string remote_terminal_command;  ///< the shell a remote terminal runs
     bool remote_terminal_elevated;  ///< run that shell with the user's administrator token
     int remote_terminal_detached_minutes;  ///< a shell nobody is attached to ends after this; 0 keeps it until Sunshine stops
+    std::optional<bool> remote_connect_enabled;
+    std::string remote_connect_virtual_ip;
+    std::string remote_connect_network_name;
+    std::string remote_connect_network_secret;
+    std::string remote_connect_peer;
 
     std::string external_ip;  ///< legacy single public address; external_endpoints wins when both are set
     std::string external_endpoints;  ///< public endpoints, `host[:port]` separated by commas

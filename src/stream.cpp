@@ -660,6 +660,7 @@ namespace stream {
     safe::shared_t<broadcast_ctx_t>::ptr_t broadcast_ref;
 
     boost::asio::ip::address localAddress;
+    std::optional<boost::asio::ip::address> refresh_rtsp_peer;  // Set at session start when endpoint refresh is negotiated.
 
     // 添加客户端名称字段
     std::string client_name;
@@ -771,6 +772,7 @@ namespace stream {
     std::uint64_t broadcast_session_id = 0;
     std::shared_ptr<void> nvidia_vsync_lease;
     std::shared_ptr<void> touch_keyboard_lease;
+    std::shared_ptr<std::atomic_bool> privacy_lease;
 
     // 保存 launch_session 的关键字段，用于动态参数更新
     bool enable_sops { false };
@@ -3828,7 +3830,7 @@ namespace stream {
 
       auto peer_address = session->video.peer.address();
       const auto peer_port = session->video.peer.port();
-      const auto source_address = session->localAddress;
+      const auto source_address = media_source_address(session->refresh_rtsp_peer, peer_address, session->localAddress);
 
       std::string_view payload { reinterpret_cast<const char *>(packet->data()), packet->data_size() };
       std::vector<uint8_t> payload_with_replacements;
@@ -4298,7 +4300,7 @@ namespace stream {
 
       auto peer_address = session->audio.peer.address();
       const auto peer_port = session->audio.peer.port();
-      const auto source_address = session->localAddress;
+      const auto source_address = media_source_address(session->refresh_rtsp_peer, peer_address, session->localAddress);
 
       auto sequenceNumber = session->audio.sequenceNumber;
       auto timestamp = session->audio.timestamp;
@@ -4619,7 +4621,9 @@ namespace stream {
 
       TUPLE_2D_REF(recv_peer, msg, *msg_opt);
       if (refresh && refresh->port()) {
-        BOOST_LOG(debug) << "Authenticated initial UDP endpoint for session " << session->launch_session_id;
+        BOOST_LOG(info) << "endpoint_auto_refresh: initial UDP endpoint verified: " << recv_peer
+                        << (recv_peer.address() != peer.address() ? " (cross-IP challenge/response)" : "")
+                        << ", session=" << session->launch_session_id;
       }
       else if (!refresh && msg.find(expected_payload) != std::string::npos) {
         // Match the new PING payload format
@@ -4641,7 +4645,11 @@ namespace stream {
       return 0;
     }
 
-    BOOST_LOG(error) << "Initial Ping Timeout"sv;
+    // A valid same-IP probe always publishes the port, so an unconfirmed refresh
+    // state with valid probes has only seen cross-IP traffic.
+    const bool unconfirmed_cross_ip_probe = refresh && !refresh->port() && refresh->stats().valid_probes != 0;
+    BOOST_LOG(error) << "Initial Ping Timeout"sv
+                     << (unconfirmed_cross_ip_probe ? ": received a cross-IP probe but no UDP endpoint was confirmed" : "");
     return -1;
   }
 
@@ -4690,7 +4698,7 @@ namespace stream {
     auto video_config = session->config.monitor;
 #ifdef _WIN32
     // ms-wts-query-session-20261121, Remarks: retain the console/RDP distinction.
-    if ((is_running_as_system_user || !display_device::w_utils::is_current_session_rdp()) &&
+    if (!session->privacy_lease && (is_running_as_system_user || !display_device::w_utils::is_current_session_rdp()) &&
         (session->use_vdd || video_config.display_name == VDD_NAME || display_device::get_display_friendly_name(video_config.display_name) == ZAKO_NAME)) video_config.display_name = VDD_NAME;
 #endif
     video_config.perf_session_id = session->launch_session_id;
@@ -4817,9 +4825,12 @@ namespace stream {
         rtsp_stream::terminate_sessions_async_if(
           stop_reason_e::client_cancel,
           [require_no_video_session]() {
-            return !require_no_video_session ||
-                   (video_session_count() == 0 &&
-                     rtsp_stream::pending_session_count() == 0);
+            const bool cancel = !require_no_video_session ||
+                                (video_session_count() == 0 && rtsp_stream::pending_session_count() == 0);
+#ifdef _WIN32
+            if (cancel) display_device::session_t::get().revoke_privacy_tickets();
+#endif
+            return cancel;
           },
           [](bool termination_started) {
             if (!termination_started) {
@@ -5077,6 +5088,7 @@ namespace stream {
       enter(streaming::join_stage_e::bookkeeping);
       session.nvidia_vsync_lease.reset();
       session.touch_keyboard_lease.reset();
+      session.privacy_lease.reset();
       perf::end_session(session.launch_session_id);
       {
         // what the clipboard did in this session, as fixed words (counts and the offer decision only; never content)
@@ -5186,6 +5198,9 @@ namespace stream {
 
       session.control.expected_peer_address = addr_string;
       auto addr = boost::asio::ip::make_address(addr_string);
+      if (session.config.endpoint_auto_refresh) {
+        session.refresh_rtsp_peer = addr;
+      }
       session.video.peer.address(addr);
       session.video.peer.port(0);
       session.audio.peer.address(addr);
@@ -5357,6 +5372,7 @@ namespace stream {
       session->launch_session_id = launch_session.id;
       session->nvidia_vsync_lease = launch_session.nvidia_vsync_lease;
       session->touch_keyboard_lease = launch_session.touch_keyboard_lease;
+      if (!launch_session.control_only) session->privacy_lease = launch_session.privacy_lease;
       session->created_at_ms = steady_now_ms();
 
       session->client_name = launch_session.client_name;
@@ -5386,6 +5402,7 @@ namespace stream {
         if (session->video.ccfb) BOOST_LOG(info) << "RFC 8888 video feedback negotiated for session " << launch_session.id;
       }
       session->config.monitor.capture_target = std::make_shared<streaming::capture_target_t>();
+      session->config.monitor.pin_display = static_cast<bool>(session->privacy_lease);
 
       session->control.connect_data = launch_session.control_connect_data;
       session->control.feedback_queue = mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback);
